@@ -1,6 +1,7 @@
 """Multi-topology equivalence verifier and tracemalloc O(N) memory/latency probe."""
 
 from .contracts import (
+    DedupReplayReport,
     FaultReplayReport,
     MemoryProbePoint,
     MemoryProbeReport,
@@ -10,6 +11,7 @@ from .contracts import (
 from .service import RoastEquivProbeService
 
 __all__ = [
+    "DedupReplayReport",
     "FaultReplayReport",
     "MemoryProbePoint",
     "MemoryProbeReport",

@@ -3,4 +3,4 @@
 from .pipeline import PhosphoRoasterPipeline
 
 __all__ = ["PhosphoRoasterPipeline"]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

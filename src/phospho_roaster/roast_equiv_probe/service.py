@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import dataclasses
 import random
 import time
 import tracemalloc
@@ -11,16 +13,29 @@ from phospho_roaster.flue_outlier_fence import FlueOutlierFenceService, OutlierF
 from phospho_roaster.fluidbed_reduce import CanonicalRoastReduction, FluidbedReduceService
 from phospho_roaster.gypsum_feed_win import FeedWindowPolicy, FluePacket, GypsumFeedWindowService
 from phospho_roaster.kiln_weight_accum import KilnWeightAccumService, OptimizerConfig
-from phospho_roaster.roast_wal_vault import RoastWalVaultService, VaultConflictError
+from phospho_roaster.pipeline import PhosphoRoasterPipeline
+from phospho_roaster.roast_dedup_arbiter import (
+    STRATEGY_BATCH_KEY_ONLY,
+    STRATEGY_FULL_HISTORY,
+    VERDICT_IDEMPOTENT_REPLAY,
+)
+from phospho_roaster.roast_wal_vault import (
+    BatchContentConflictError,
+    RoastWalVaultService,
+    VaultConflictError,
+)
 from phospho_roaster.sulfur_scale_align import SulfurScaleAlignService
 
 from .contracts import (
+    DedupReplayReport,
     FaultReplayReport,
     MemoryProbePoint,
     MemoryProbeReport,
     TopologyParityReport,
     TopologyRunResult,
 )
+
+_WIDE_LOOKBACK_MS = 86_400_000
 
 
 class RoastEquivProbeService:
@@ -169,6 +184,342 @@ class RoastEquivProbeService:
         scale_factor = max(1.0, points[-1].item_count / max(1, points[0].item_count))
         peak_ratio = points[-1].peak_memory_kb / max(1e-6, points[0].peak_memory_kb)
         return MemoryProbeReport(peak_ratio <= (scale_factor * 1.6 + 1.0), peak_ratio, tuple(points))
+
+    def run_dedup_replay(
+        self,
+        items: int = 48,
+        overlap: int = 10,
+        threads: int = 4,
+        stress_batches: int = 10,
+    ) -> DedupReplayReport:
+        """Replay dedup fault scenarios and emit the adjudication 核查单汇总."""
+        total = max(16, int(items))
+        chunk_size = max(4, total // 4)
+        overlap_n = max(1, min(int(overlap), chunk_size - 1))
+        thread_n = max(2, int(threads))
+        stress_batch_n = max(4, int(stress_batches))
+
+        packets, cutoff = self.synthesize_stream(total, seed=31337)
+        chunks = self._overlapping_chunks(packets, chunk_size, overlap_n)
+
+        # --- Scenario 1: whole vs overlapping split alignment + adjudication ---
+        whole_pipe = PhosphoRoasterPipeline(":memory:")
+        split_pipe = PhosphoRoasterPipeline(":memory:")
+        try:
+            whole_pipe.submit_batch(
+                "whole-01", packets, cutoff, lookback_ms=_WIDE_LOOKBACK_MS
+            )
+            whole_epoch = whole_pipe.get_active_epoch()
+
+            split_outcomes = [
+                split_pipe.submit_batch(
+                    f"split-{idx:03d}", chunk, cutoff, lookback_ms=_WIDE_LOOKBACK_MS
+                )
+                for idx, chunk in enumerate(chunks)
+            ]
+            split_epoch = split_pipe.get_active_epoch()
+
+            alignment_ok = (
+                split_epoch["total_accumulator"] == whole_epoch["total_accumulator"]
+                and split_epoch["canonical_digest"] == whole_epoch["canonical_digest"]
+            )
+            not_double_ok = (
+                split_epoch["active_packet_count"] == whole_epoch["active_packet_count"]
+            )
+
+            split_audits = [out.dedup_audit for out in split_outcomes]
+            adjudication_ok = (
+                split_audits[0]["strategy"] == STRATEGY_BATCH_KEY_ONLY
+                and split_audits[0]["lookups_performed"] == 0
+                and all(a["strategy"] == STRATEGY_FULL_HISTORY for a in split_audits[1:])
+                and any(a["duplicate_point_count"] > 0 for a in split_audits[1:])
+            )
+            # Disjoint far-future window must fall back to the exact fast path.
+            far_packets, far_cutoff = self.synthesize_stream(
+                8, base_ts_ms=cutoff + 3 * _WIDE_LOOKBACK_MS, seed=99
+            )
+            far_out = split_pipe.submit_batch(
+                "split-far", far_packets, far_cutoff, lookback_ms=_WIDE_LOOKBACK_MS
+            )
+            adjudication_ok = adjudication_ok and (
+                far_out.dedup_audit["strategy"] == STRATEGY_BATCH_KEY_ONLY
+            )
+            # Operator-forced override must be honored and recorded.
+            forced_packets, forced_cutoff = self.synthesize_stream(
+                6, base_ts_ms=cutoff + 6 * _WIDE_LOOKBACK_MS, seed=98
+            )
+            forced_out = split_pipe.submit_batch(
+                "split-forced",
+                forced_packets,
+                forced_cutoff,
+                lookback_ms=_WIDE_LOOKBACK_MS,
+                forced_dedup_strategy=STRATEGY_FULL_HISTORY,
+            )
+            adjudication_ok = adjudication_ok and (
+                forced_out.dedup_audit["strategy"] == STRATEGY_FULL_HISTORY
+                and forced_out.dedup_audit["forced"]
+            )
+
+            # --- Scenario 2: same key + same content -> idempotent replay ---
+            before_replay = split_pipe.get_active_epoch()
+            replay_out = split_pipe.submit_batch(
+                "split-000", chunks[0], cutoff, lookback_ms=_WIDE_LOOKBACK_MS
+            )
+            after_replay = split_pipe.get_active_epoch()
+            replay_ok = (
+                replay_out.duplicate
+                and replay_out.dedup_audit["verdict"] == VERDICT_IDEMPOTENT_REPLAY
+                and replay_out.epoch_id == split_outcomes[0].epoch_id
+                and before_replay["epoch_id"] == after_replay["epoch_id"]
+                and before_replay["total_accumulator"] == after_replay["total_accumulator"]
+            )
+
+            # --- Scenario 3: same key + changed readings -> accurate conflict ---
+            mutated = list(chunks[0])
+            mutated[0] = dataclasses.replace(
+                mutated[0], so2_kpa=round(mutated[0].so2_kpa + 0.5, 4)
+            )
+            mutated.append(
+                dataclasses.replace(
+                    mutated[-1], sensor_slot="S09", packet_seq=999001,
+                    observed_ts_ms=cutoff - 123_456,
+                )
+            )
+            conflict_detail: dict[str, object] = {}
+            conflict_raised = False
+            try:
+                split_pipe.submit_batch(
+                    "split-000", mutated, cutoff, lookback_ms=_WIDE_LOOKBACK_MS
+                )
+            except BatchContentConflictError as exc:
+                conflict_raised = True
+                conflict_detail = exc.detail
+            after_conflict = split_pipe.get_active_epoch()
+            conflict_ok = (
+                conflict_raised
+                and int(conflict_detail.get("modified_count", 0)) >= 1
+                and int(conflict_detail.get("added_count", 0)) >= 1
+                and after_conflict["total_accumulator"] == after_replay["total_accumulator"]
+            )
+            audit_samples = tuple(split_pipe.list_dedup_audits(limit=4))
+        finally:
+            whole_pipe.close()
+            split_pipe.close()
+
+        # --- Scenario 4: extreme over-temperature stress (latency + peak memory) ---
+        (
+            stress_ok,
+            base_p95,
+            full_p95,
+            stress_peak_kb,
+            stress_registry_points,
+        ) = self._run_extreme_temp_stress(total, stress_batch_n, overlap_n)
+
+        # --- Scenario 5: high-concurrency overlapping submissions ---
+        conc_ok = self._run_concurrent_dedup(packets, cutoff, chunks, thread_n)
+
+        checks = (
+            replay_ok,
+            conflict_ok,
+            not_double_ok,
+            alignment_ok,
+            adjudication_ok,
+            stress_ok,
+            conc_ok,
+        )
+        return DedupReplayReport(
+            idempotent_replay_ok=replay_ok,
+            content_conflict_ok=conflict_ok,
+            overlap_not_double_counted=not_double_ok,
+            split_whole_alignment_ok=alignment_ok,
+            strategy_adjudication_ok=adjudication_ok,
+            extreme_temp_stress_ok=stress_ok,
+            concurrency_ok=conc_ok,
+            conflict_detail=conflict_detail,
+            whole_active_count=int(whole_epoch["active_packet_count"]),
+            split_active_count=int(split_epoch["active_packet_count"]),
+            stress_baseline_p95_ms=base_p95,
+            stress_full_history_p95_ms=full_p95,
+            stress_peak_memory_kb=stress_peak_kb,
+            stress_registry_points=stress_registry_points,
+            concurrent_threads=thread_n,
+            audit_samples=audit_samples,
+            all_passed=all(checks),
+        )
+
+    def _run_extreme_temp_stress(
+        self, total: int, stress_batches: int, overlap_n: int
+    ) -> tuple[bool, float, float, float, int]:
+        hot_packets, hot_cutoff = self._synthesize_extreme_stream(total * 2, seed=5501)
+        expected_active = len(
+            self._intake.ingest_packets(
+                hot_packets,
+                FeedWindowPolicy(hot_cutoff, lookback_ms=_WIDE_LOOKBACK_MS),
+            ).active_packets
+        )
+        chunk = max(4, (total * 2) // stress_batches)
+
+        # Baseline: disjoint chunks -> BATCH_KEY_ONLY fast path.
+        base_pipe = PhosphoRoasterPipeline(":memory:")
+        base_lat: list[float] = []
+        try:
+            for idx, part in enumerate(self._disjoint_chunks(hot_packets, chunk)):
+                t0 = time.perf_counter()
+                base_pipe.submit_batch(
+                    f"base-{idx:03d}", part, hot_cutoff, lookback_ms=_WIDE_LOOKBACK_MS
+                )
+                base_lat.append((time.perf_counter() - t0) * 1000.0)
+        finally:
+            base_pipe.close()
+        base_p95 = self._p95(base_lat)
+
+        # FULL_HISTORY: pre-grow the registry, then submit overlapping chunks
+        # under tracemalloc to prove peak memory does not track registry growth.
+        full_pipe = PhosphoRoasterPipeline(":memory:")
+        full_lat: list[float] = []
+        grow_packets, grow_cutoff = self._synthesize_extreme_stream(
+            total * 4, base_ts_ms=1765280000000 + 4 * _WIDE_LOOKBACK_MS, seed=6602
+        )
+        try:
+            for idx, part in enumerate(self._disjoint_chunks(grow_packets, chunk)):
+                full_pipe.submit_batch(
+                    f"grow-{idx:03d}", part, grow_cutoff, lookback_ms=_WIDE_LOOKBACK_MS
+                )
+            registry_points = full_pipe.get_dedup_registry_stats()["registered_points"]
+
+            was_tracing = tracemalloc.is_tracing()
+            if not was_tracing:
+                tracemalloc.start()
+            try:
+                tracemalloc.reset_peak()
+                for idx, part in enumerate(
+                    self._overlapping_chunks(hot_packets, chunk, overlap_n)
+                ):
+                    t0 = time.perf_counter()
+                    full_pipe.submit_batch(
+                        f"hot-{idx:03d}", part, hot_cutoff, lookback_ms=_WIDE_LOOKBACK_MS
+                    )
+                    full_lat.append((time.perf_counter() - t0) * 1000.0)
+                _, peak_bytes = tracemalloc.get_traced_memory()
+            finally:
+                if not was_tracing and tracemalloc.is_tracing():
+                    tracemalloc.stop()
+
+            stats = full_pipe.get_dedup_registry_stats()
+            epoch = full_pipe.get_active_epoch()
+            hot_registered = stats["registered_points"] - registry_points
+            correctness_ok = (
+                hot_registered == expected_active
+                and epoch["active_packet_count"] >= expected_active
+            )
+        finally:
+            full_pipe.close()
+
+        full_p95 = self._p95(full_lat)
+        peak_kb = peak_bytes / 1024.0
+        latency_ok = full_p95 <= max(base_p95 * 8.0, base_p95 + 25.0)
+        # Peak memory must stay bounded per processed packet even with a
+        # registry 4x larger than the measured stream (no full-history loads).
+        memory_ok = (peak_bytes / max(1, total * 2)) <= 24_000
+        return (
+            correctness_ok and latency_ok and memory_ok,
+            base_p95,
+            full_p95,
+            peak_kb,
+            hot_registered,
+        )
+
+    def _run_concurrent_dedup(
+        self,
+        packets: Sequence[FluePacket],
+        cutoff: int,
+        chunks: Sequence[tuple[FluePacket, ...]],
+        threads: int,
+    ) -> bool:
+        pipe = PhosphoRoasterPipeline(":memory:")
+        errors: list[BaseException] = []
+        try:
+            def _submit(idx_chunk: tuple[int, tuple[FluePacket, ...]]) -> None:
+                idx, chunk = idx_chunk
+                try:
+                    pipe.submit_batch(
+                        f"conc-{idx:03d}", chunk, cutoff, lookback_ms=_WIDE_LOOKBACK_MS
+                    )
+                except BaseException as exc:  # noqa: BLE001 - collected for assertion
+                    errors.append(exc)
+
+            with ThreadPoolExecutor(max_workers=threads) as pool:
+                list(pool.map(_submit, enumerate(chunks)))
+
+            expected = len(
+                self._intake.ingest_packets(
+                    packets, FeedWindowPolicy(cutoff, lookback_ms=_WIDE_LOOKBACK_MS)
+                ).active_packets
+            )
+            epoch = pipe.get_active_epoch()
+            return (
+                not errors
+                and pipe.get_dedup_registry_stats()["registered_points"] == expected
+                and epoch["active_packet_count"] == expected
+            )
+        finally:
+            pipe.close()
+
+    def _synthesize_extreme_stream(
+        self, item_count: int, base_ts_ms: int = 1765280000000, bed_count: int = 4, seed: int = 5501
+    ) -> tuple[list[FluePacket], int]:
+        """Over-temperature stream: valid extremes near 1600C plus rejectable spikes."""
+        rng = random.Random(seed)
+        packets: list[FluePacket] = []
+        cutoff = base_ts_ms + item_count * 500
+        for idx in range(item_count):
+            b_idx = (idx % max(1, bed_count)) + 1
+            temp_c = round(1535.0 + b_idx * 12.0 + rng.uniform(-8.0, 8.0), 3)
+            if idx % 17 == 0:
+                temp_c = 1700.0  # beyond max_valid_temp_c: rejected at intake
+            so2 = round(11.4 + b_idx * 0.15 + rng.uniform(-0.3, 0.3), 4)
+            o2 = round(6.0 - b_idx * 0.07 + rng.uniform(-0.2, 0.2), 4)
+            feed = round(28.5 + b_idx * 0.3 + rng.uniform(-0.5, 0.5), 3)
+            dust = round(150.0 + rng.uniform(-30.0, 40.0), 2)
+            conv = round(min(0.97, max(0.7, 0.88 + rng.uniform(-0.015, 0.015))), 5)
+            packets.append(
+                FluePacket(
+                    f"FB-HOT-{b_idx:02d}", f"S{(idx % 3) + 1:02d}", base_ts_ms + idx * 450,
+                    idx + 1, so2, o2, temp_c, feed, dust, conv, 1.0, False, False,
+                )
+            )
+        return packets, cutoff
+
+    @staticmethod
+    def _overlapping_chunks(
+        packets: Sequence[FluePacket], chunk_size: int, overlap: int
+    ) -> list[tuple[FluePacket, ...]]:
+        step = max(1, int(chunk_size) - max(0, int(overlap)))
+        size = max(1, int(chunk_size))
+        chunks: list[tuple[FluePacket, ...]] = []
+        cursor = 0
+        while cursor < len(packets):
+            chunks.append(tuple(packets[cursor : cursor + size]))
+            cursor += step
+        return chunks
+
+    @staticmethod
+    def _disjoint_chunks(
+        packets: Sequence[FluePacket], chunk_size: int
+    ) -> list[tuple[FluePacket, ...]]:
+        size = max(1, int(chunk_size))
+        return [
+            tuple(packets[cursor : cursor + size])
+            for cursor in range(0, len(packets), size)
+        ]
+
+    @staticmethod
+    def _p95(latencies_ms: Sequence[float]) -> float:
+        if not latencies_ms:
+            return 0.0
+        ordered = sorted(latencies_ms)
+        idx = min(len(ordered) - 1, int(0.95 * (len(ordered) - 1)))
+        return ordered[idx]
 
     def _execute_topology(
         self, name: str, chunks: Sequence[tuple[FluePacket, ...]], policy: FeedWindowPolicy

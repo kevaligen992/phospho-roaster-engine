@@ -2,6 +2,10 @@
 
 from .contracts import (
     BatchCommitReceipt,
+    BatchContentConflictError,
+    DedupBedSpan,
+    DedupCommitBundle,
+    DedupPointRecord,
     EpochSnapshot,
     RetractionReceipt,
     RollbackReceipt,
@@ -11,6 +15,10 @@ from .service import RoastWalVaultService
 
 __all__ = [
     "BatchCommitReceipt",
+    "BatchContentConflictError",
+    "DedupBedSpan",
+    "DedupCommitBundle",
+    "DedupPointRecord",
     "EpochSnapshot",
     "RetractionReceipt",
     "RoastWalVaultService",

@@ -13,6 +13,60 @@ class VaultConflictError(RuntimeError):
     """Raised when optimistic epoch lock or revision token validation fails."""
 
 
+class BatchContentConflictError(VaultConflictError):
+    """Raised when an idempotency key is resubmitted with different batch content.
+
+    Carries a structured ``detail`` dictionary describing the accurate
+    measurement-point diff (added / removed / modified canonical point keys)
+    between the stored batch and the conflicting retransmission.
+    """
+
+    def __init__(self, message: str, detail: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.detail: dict[str, Any] = dict(detail or {})
+
+
+@dataclass(frozen=True)
+class DedupPointRecord:
+    """Single committed measurement point registered for cross-batch dedup."""
+
+    point_key: str
+    point_digest: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"point_key": self.point_key, "point_digest": self.point_digest}
+
+
+@dataclass(frozen=True)
+class DedupBedSpan:
+    """Observed timestamp span of the points a batch registered for one bed."""
+
+    bed_id: str
+    min_ts_ms: int
+    max_ts_ms: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"bed_id": self.bed_id, "min_ts_ms": self.min_ts_ms, "max_ts_ms": self.max_ts_ms}
+
+
+@dataclass(frozen=True)
+class DedupCommitBundle:
+    """Atomic dedup sidecar persisted with a batch commit in one transaction."""
+
+    content_digest: str
+    points: tuple[DedupPointRecord, ...]
+    bed_spans: tuple[DedupBedSpan, ...]
+    audit_report: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "content_digest": self.content_digest,
+            "points": [p.to_dict() for p in self.points],
+            "bed_spans": [s.to_dict() for s in self.bed_spans],
+            "audit_report": self.audit_report,
+        }
+
+
 @dataclass(frozen=True)
 class EpochSnapshot:
     """Persisted checkpoint state for a fluidized-bed calcination rule epoch."""

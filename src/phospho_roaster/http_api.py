@@ -7,10 +7,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from phospho_roaster.pipeline import PhosphoRoasterPipeline
-from phospho_roaster.roast_wal_vault import VaultConflictError
+from phospho_roaster.roast_wal_vault import BatchContentConflictError, VaultConflictError
 
 ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness and active epoch status"},
@@ -34,6 +34,11 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
         "method": "POST",
         "path": "/api/v1/roaster/rollback",
         "summary": "Roll back calcination rule epoch and fence downstream accumulators",
+    },
+    {
+        "method": "GET",
+        "path": "/api/v1/roaster/dedup/audits",
+        "summary": "List persisted cross-batch dedup adjudication audit slips (核查单)",
     },
 )
 
@@ -84,6 +89,22 @@ class RoasterApiRouter:
                     },
                 )
 
+        if verb == "GET" and path == "/api/v1/roaster/dedup/audits":
+            query = parse_qs(urlparse(raw_path).query)
+            try:
+                limit = int(query.get("limit", ["50"])[0])
+            except (TypeError, ValueError):
+                limit = 50
+            with self._lock:
+                return (
+                    int(HTTPStatus.OK),
+                    {
+                        "service": "phospho_roaster",
+                        "registry": self._pipeline.get_dedup_registry_stats(),
+                        "audits": self._pipeline.list_dedup_audits(limit=limit),
+                    },
+                )
+
         body = payload or {}
         if verb == "POST" and path == "/api/v1/roaster/batches":
             return self._handle_submit_batch(body)
@@ -118,8 +139,11 @@ class RoasterApiRouter:
                     lookback_ms=int(body.get("lookback_ms", 3_600_000)),
                     expected_epoch=body.get("expected_epoch"),
                     expected_revision=body.get("expected_revision"),
+                    forced_dedup_strategy=body.get("dedup_strategy"),
                 )
             return int(HTTPStatus.OK), outcome.to_dict()
+        except BatchContentConflictError as exc:
+            return int(HTTPStatus.CONFLICT), {"error": "batch_content_conflict", "detail": exc.detail}
         except VaultConflictError as exc:
             return int(HTTPStatus.CONFLICT), {"error": "optimistic_lock_conflict", "detail": str(exc)}
         except (KeyError, TypeError, ValueError) as exc:

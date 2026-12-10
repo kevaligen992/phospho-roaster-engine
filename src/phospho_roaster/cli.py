@@ -28,6 +28,7 @@ def _default_sample_paths() -> list[Path]:
 
 def run_demo_diagnostics() -> dict[str, Any]:
     pipeline = PhosphoRoasterPipeline(db_path=":memory:")
+    probe = RoastEquivProbeService()
     try:
         sample_files = _default_sample_paths()
         outcomes: list[dict[str, Any]] = []
@@ -41,7 +42,7 @@ def run_demo_diagnostics() -> dict[str, Any]:
                 )
                 outcomes.append(outcome.to_dict())
         else:
-            packets, cutoff = pipeline.probe.synthesize_stream(12, seed=9802)
+            packets, cutoff = probe.synthesize_stream(12, seed=9802)
             outcome = pipeline.submit_batch(
                 idempotency_key="demo-synthetic-01",
                 raw_packets=packets,
@@ -49,13 +50,14 @@ def run_demo_diagnostics() -> dict[str, Any]:
             )
             outcomes.append(outcome.to_dict())
 
-        synth_packets, synth_cutoff = pipeline.probe.synthesize_stream(18, seed=9802)
-        parity = pipeline.probe.verify_topology_parity(synth_packets, synth_cutoff)
+        synth_packets, synth_cutoff = probe.synthesize_stream(18, seed=9802)
+        parity = probe.verify_topology_parity(synth_packets, synth_cutoff)
         return {
             "mode": "demo",
             "submitted_runs": outcomes,
             "active_epoch": pipeline.get_active_epoch(),
             "quarantine_events": pipeline.list_quarantine_events(active_only=True),
+            "dedup_registry": pipeline.get_dedup_registry_stats(),
             "topology_parity_ok": parity.all_passed,
             "parity_max_metric_drift": parity.max_metric_drift,
             "parity_max_weight_drift": parity.max_weight_drift,
@@ -130,6 +132,18 @@ def run_fault_replay_cli(items: int = 24) -> dict[str, Any]:
     }
 
 
+def run_dedup_replay_cli(items: int, overlap: int, threads: int, stress_batches: int) -> dict[str, Any]:
+    probe = RoastEquivProbeService()
+    report = probe.run_dedup_replay(
+        items=items, overlap=overlap, threads=threads, stress_batches=stress_batches
+    )
+    return {
+        "mode": "dedup-replay",
+        "dedup_replay": report.to_dict(),
+        "overall_ok": report.all_passed,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="phospho_roaster",
@@ -145,6 +159,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     fault_p = sub.add_parser("fault-replay", help="Verify topology parity and replay concurrency/version faults")
     fault_p.add_argument("--items", type=int, default=24, help="Packets used in topology parity verification")
+
+    dedup_p = sub.add_parser(
+        "dedup-replay",
+        help="Replay dedup adjudication scenarios (replay/conflict/overlap/stress) and emit audit slips",
+    )
+    dedup_p.add_argument("--items", type=int, default=48, help="Packets synthesized for alignment scenarios")
+    dedup_p.add_argument("--overlap", type=int, default=10, help="Overlapping points between adjacent windows")
+    dedup_p.add_argument("--threads", type=int, default=4, help="Concurrent submitter threads")
+    dedup_p.add_argument("--stress-batches", type=int, default=10, help="Batches used in the thermal stress probe")
 
     serve_p = sub.add_parser("serve", help="Start standard-library HTTP API server")
     serve_p.add_argument("--host", default="0.0.0.0", help="Bind host")
@@ -171,6 +194,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "fault-replay":
         result = run_fault_replay_cli(items=args.items)
+        print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0 if result["overall_ok"] else 1
+
+    if args.command == "dedup-replay":
+        result = run_dedup_replay_cli(args.items, args.overlap, args.threads, args.stress_batches)
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
         return 0 if result["overall_ok"] else 1
 

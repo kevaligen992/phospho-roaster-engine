@@ -32,13 +32,16 @@ PYTHONPATH=src python3 -m phospho_roaster.cli bench --items 400 --batches 20
 # 多拓扑数值一致性（单条/微批/整批/乱序/多床分片/含掩码填充）与版本故障回放
 PYTHONPATH=src python3 -m phospho_roaster.cli fault-replay --items 24
 
+# 跨批防重裁决回放（同号重试/改值冲突/窗重叠/极端超温/高并发）并输出核查单
+PYTHONPATH=src python3 -m phospho_roaster.cli dedup-replay --items 48 --overlap 10 --threads 4
+
 # 启动标准库 HTTP 诊断与批提交服务
 PYTHONPATH=src python3 -m phospho_roaster.cli serve --host 127.0.0.1 --port 8080
 ```
 
 ## 系统架构与独立业务模块
 
-系统采用严格无环有向依赖（DAG）划分为 7 个物理隔离的领域子包（均位于 `src/phospho_roaster/`），跨模块仅通过公开契约与服务门面交互：
+系统采用严格无环有向依赖（DAG）划分为 8 个物理隔离的领域子包（均位于 `src/phospho_roaster/`），跨模块仅通过公开契约与服务门面交互：
 
 | 子包 | 职责 |
 | --- | --- |
@@ -47,8 +50,9 @@ PYTHONPATH=src python3 -m phospho_roaster.cli serve --host 127.0.0.1 --port 8080
 | `fluidbed_reduce` | `1e9` 整数微单位精确可交换累加器、多床层分片规范归约、SHA-256 规范摘要与零漂移迟到分片撤回 |
 | `kiln_weight_accum` | 硫转化率预测模型微批梯度精确累积、全局梯度范数裁剪、热步长衰减与版本令牌隔离 |
 | `flue_outlier_fence` | 粉尘突增与离群床层衰减/隔离仲裁、极端异常分值防溢出归一化与过期策略版本拦截 |
-| `roast_wal_vault` | SQLite WAL 持久化账本（`roast_rule_epochs`、`bed_batches`、`quarantine_events`）、`BEGIN IMMEDIATE` 乐观锁、幂等批去重、迟到批撤回与纪元回滚 |
-| `roast_equiv_probe` | 六拓扑数值等价验证器、多故障场景回放器与基于 `tracemalloc` 的线性内存/延迟探测 |
+| `roast_wal_vault` | SQLite WAL 持久化账本（`roast_rule_epochs`、`bed_batches`、`quarantine_events`、`dedup_points`、`dedup_bed_spans`、`dedup_audits`）、`BEGIN IMMEDIATE` 乐观锁、幂等批去重、迟到批撤回与纪元回滚 |
+| `roast_dedup_arbiter` | 批次内容指纹幂等判定、改值重传精确冲突报告、跨批重叠测点级防重、仅核批次号/全历史测点双策略裁决与核查单签发 |
+| `roast_equiv_probe` | 六拓扑数值等价验证器、多故障场景回放器、防重裁决回放器与基于 `tracemalloc` 的线性内存/延迟探测 |
 
 顶层编排与接口位于 `pipeline.py`、`http_api.py` 与 `cli.py`。详细架构与数据契约见 `docs/DESIGN.md` 与 `docs/SPEC.md`。
 
@@ -58,10 +62,11 @@ PYTHONPATH=src python3 -m phospho_roaster.cli serve --host 127.0.0.1 --port 8080
 
 - `GET /healthz`：健康状态与当前激活纪元/版本令牌
 - `GET /routes`：查看已注册路由清单
-- `POST /api/v1/roaster/batches`：提交沸腾床烟气微批，执行因果过滤、离群衰减、精确归约、梯度步进与 WAL 提交
+- `POST /api/v1/roaster/batches`：提交沸腾床烟气微批，执行防重裁决、因果过滤、离群衰减、精确归约、梯度步进与 WAL 提交；同号同内容重试返回原回执，同号改值重传返回 `409 batch_content_conflict` 及精确测点差异
 - `GET /api/v1/roaster/epochs`：查询当前激活纪元、历史纪元快照与生效中的床层隔离事件
-- `POST /api/v1/roaster/retract`：按幂等键撤回迟到或受污染床层批次并无漂移重算活动账本
+- `POST /api/v1/roaster/retract`：按幂等键撤回迟到或受污染床层批次并无漂移重算活动账本（同步清除其防重注册测点）
 - `POST /api/v1/roaster/rollback`：将焙烧规则回滚至目标历史纪元并签发新版本令牌隔离旧累加器
+- `GET /api/v1/roaster/dedup/audits?limit=N`：查询持久化的跨批防重裁决核查单与注册表规模
 
 ## 后续阶段演进预留
 

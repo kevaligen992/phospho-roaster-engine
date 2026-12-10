@@ -106,3 +106,47 @@ class MemoryProbeReport:
             "peak_ratio_large_to_small": round(self.peak_ratio_large_to_small, 3),
             "points": [pt.to_dict() for pt in self.points],
         }
+
+
+@dataclass(frozen=True)
+class DedupReplayReport:
+    """核查单汇总: replay verification of dedup adjudication across fault scenarios."""
+
+    idempotent_replay_ok: bool
+    content_conflict_ok: bool
+    overlap_not_double_counted: bool
+    split_whole_alignment_ok: bool
+    strategy_adjudication_ok: bool
+    extreme_temp_stress_ok: bool
+    concurrency_ok: bool
+    conflict_detail: dict[str, Any]
+    whole_active_count: int
+    split_active_count: int
+    stress_baseline_p95_ms: float
+    stress_full_history_p95_ms: float
+    stress_peak_memory_kb: float
+    stress_registry_points: int
+    concurrent_threads: int
+    audit_samples: tuple[dict[str, Any], ...]
+    all_passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "idempotent_replay_ok": self.idempotent_replay_ok,
+            "content_conflict_ok": self.content_conflict_ok,
+            "overlap_not_double_counted": self.overlap_not_double_counted,
+            "split_whole_alignment_ok": self.split_whole_alignment_ok,
+            "strategy_adjudication_ok": self.strategy_adjudication_ok,
+            "extreme_temp_stress_ok": self.extreme_temp_stress_ok,
+            "concurrency_ok": self.concurrency_ok,
+            "conflict_detail": self.conflict_detail,
+            "whole_active_count": self.whole_active_count,
+            "split_active_count": self.split_active_count,
+            "stress_baseline_p95_ms": round(self.stress_baseline_p95_ms, 3),
+            "stress_full_history_p95_ms": round(self.stress_full_history_p95_ms, 3),
+            "stress_peak_memory_kb": round(self.stress_peak_memory_kb, 3),
+            "stress_registry_points": self.stress_registry_points,
+            "concurrent_threads": self.concurrent_threads,
+            "audit_samples": [dict(item) for item in self.audit_samples],
+            "all_passed": self.all_passed,
+        }
